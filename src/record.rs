@@ -4,13 +4,28 @@
 //! on-wire encoding is `9 + payload_len` bytes:
 //! `[channel: u8][priority: u8][payload_len: u8][seq: u16 LE]
 //!   [time_s: u32 LE][payload …]`.
+//!
+//! A packed frame is
+//! `[epoch_lo: u8][count: u8][record …][epoch: u32 LE][crc16: u16 LE]`
+//! — see [`crate::integrity`] for the trailer's integrity tag.
 
 /// Largest payload a record can carry. With the default 80-byte MTU and
 /// the 2-byte frame header, a maximal record still fits in one frame.
 pub const MAX_PAYLOAD: usize = 32;
 
 /// Frame header bytes prepended by the packer (`epoch_lo`, `count`).
+///
+/// `epoch_lo` is the low byte of the epoch, kept for cheap
+/// correlation; the authoritative 32-bit epoch is in the frame trailer
+/// (see [`FRAME_TRAILER`]).
 pub const FRAME_HEADER: usize = 2;
+
+/// Frame trailer bytes appended by the packer: a full 32-bit epoch
+/// (`u32 LE`) followed by a CRC-16 integrity tag (`u16 LE`).
+///
+/// The trailer is reserved before records are chosen, so a frame never
+/// exceeds the MTU and the CRC always covers a whole frame.
+pub const FRAME_TRAILER: usize = 6;
 
 /// Delivery priority. Declaration order is the sort order:
 /// `Alarm > State > Telemetry`.
@@ -42,7 +57,15 @@ pub struct Record {
     pub channel: u8,
     /// Priority class.
     pub priority: Priority,
-    /// Per-channel sequence number (wraps; gaps reveal suppression/drops).
+    /// Link-wide transmit sequence number, assigned by the packer when
+    /// the record is written into a frame (so it is monotonic in
+    /// transmit order, whatever the priority ordering does).
+    ///
+    /// It is `0` while the record is still queued — the number only
+    /// exists on the wire. A hole in the sequence means a record never
+    /// reached the wire (rejected by the queue or evicted); a sample
+    /// the deadband coalesced away consumes no sequence number at all.
+    /// The counter wraps at 65536.
     pub seq: u16,
     /// Caller-supplied timestamp in seconds (monotonic clock of choice).
     pub time_s: u32,

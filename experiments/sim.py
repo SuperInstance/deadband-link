@@ -12,7 +12,8 @@ Link model (the NoModem-measured envelope, see README):
   - cycle: 60 s link-up window + 10 s reconnect gap
   - per window: at most 20 frames (packets), each frame takes 1 s to send
   - frame: 2-byte header + records of 13 bytes (9 header + 4 payload)
-    -> at most 6 records per 80-byte frame
+    + 6-byte trailer (32-bit epoch + CRC-16)
+    -> at most 5 records per 80-byte frame
 
 Channels (30 minutes = 1800 s):
   0 temp      every 10 s, slow random walk,        delta 5,   heartbeat 120
@@ -38,8 +39,9 @@ PACKETS_PER_WINDOW = 20
 BYTES_PER_WINDOW = 20 * 80
 MTU = 80
 FRAME_HEADER = 2
+FRAME_TRAILER = 6     # 4-byte epoch + 2-byte CRC-16
 REC = 13              # 9-byte record header + 4-byte payload
-PER_FRAME = (MTU - FRAME_HEADER) // REC   # 6
+PER_FRAME = (MTU - FRAME_HEADER - FRAME_TRAILER) // REC   # 5
 QUEUE_CAP = 256
 
 # name, period_s, delta, heartbeat_s, generator kind
@@ -110,6 +112,7 @@ def run(events, use_deadband):
     suppressed = 0
     dropped = 0
     delivered = []           # (t_gen, t_delivered, pri)
+    kept_by_channel = [0] * len(CHANNELS)
     packets = 0
     windows = 0
     windows_exhausted = 0
@@ -182,8 +185,9 @@ def run(events, use_deadband):
                 run.win_packets += 1
                 if run.win_packets >= PACKETS_PER_WINDOW:
                     run.prev_exhausted = True
-                for (gt, _ch, pri) in frame_recs:
+                for (gt, ch, pri) in frame_recs:
                     delivered.append((gt, t + 1, pri))
+                    kept_by_channel[ch] += 1
                 t += 1   # 1 s per packet
                 continue
         t += 1
@@ -203,6 +207,7 @@ def run(events, use_deadband):
         "mean_staleness_s": round(sum(tel_del) / len(tel_del), 2) if tel_del else None,
         "alarm_mean_latency_s": round(sum(alm_del) / len(alm_del), 2) if alm_del else None,
         "alarms_delivered": f"{len(alm_del)}/{alm_total}",
+        "kept_by_channel": kept_by_channel,
         "windows": windows,
         "windows_exhausted": windows_exhausted,
         "pct_windows_exhausted": round(100.0 * windows_exhausted / windows, 1) if windows else 0.0,

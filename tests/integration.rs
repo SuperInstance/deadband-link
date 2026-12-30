@@ -1,5 +1,7 @@
+use deadband_link::record::{FRAME_HEADER, FRAME_TRAILER};
 use deadband_link::{
-    Channel, DeadbandLink, Decision, Ledger, OfferOutcome, Packer, Priority, Queue, Record, Refusal,
+    decode_frame, verify_frame, Channel, DeadbandLink, Decision, FrameError, Ledger, OfferOutcome,
+    Packer, Priority, PushOutcome, Queue, Record, Refusal,
 };
 
 #[test]
@@ -128,7 +130,8 @@ fn packer_reports_oversize_record_and_makes_progress() {
     // does not wedge the queue); alone in the queue, the alarm is then
     // reported RecordTooLarge and drop-counted.
     let n = packer.pack_next(&mut q, &mut ledger, &mut frame).unwrap();
-    assert_eq!(n, 15);
+    // Header + one 13-byte record + trailer (epoch + CRC-16).
+    assert_eq!(n, FRAME_HEADER + 13 + FRAME_TRAILER);
     assert_eq!(
         packer.pack_next(&mut q, &mut ledger, &mut frame),
         Err(Refusal::RecordTooLarge { len: 41, mtu: 40 })
@@ -153,6 +156,93 @@ fn link_end_to_end_window_cycle() {
     link.reconnect();
     assert_eq!(link.ledger.epoch(), 1);
     assert_eq!(link.ledger.packets_used(), 0);
+}
+
+#[test]
+fn frame_carries_an_integrity_tag_and_rejects_a_flipped_bit() {
+    let mut link = DeadbandLink::<1, 4, 80>::new(160, 2);
+    link.set_channel(0, 50, 0);
+    assert!(link.offer(0, 100, 0).is_send());
+    let mut frame = [0u8; 80];
+    let n = link.pack_next(&mut frame).unwrap();
+    assert!(verify_frame(&frame[..n]));
+
+    // Flip one payload bit: the CRC must catch it.
+    let mut corrupted = frame;
+    corrupted[FRAME_HEADER + 9] ^= 0x01;
+    assert!(!verify_frame(&corrupted[..n]));
+
+    let mut out = [Record::new(0, Priority::Telemetry, 0, 0, &[0; 4]); 4];
+    assert_eq!(
+        decode_frame(&corrupted[..n], &mut out),
+        Err(FrameError::BadCrc)
+    );
+    assert_eq!(decode_frame(&frame[..n], &mut out), Ok(1));
+    assert_eq!(out[0].payload(), &100i32.to_le_bytes());
+}
+
+#[test]
+fn sequence_numbers_follow_transmit_order() {
+    let mut link = DeadbandLink::<1, 4, 80>::new(160, 2);
+    link.set_channel(0, 50, 0);
+    assert!(link.offer(0, 100, 0).is_send());
+    assert_eq!(link.alarm(0, &[1], 0), Some(PushOutcome::Stored));
+    let mut frame = [0u8; 80];
+    let n = link.pack_next(&mut frame).unwrap();
+    // The alarm is packed first, so it carries the lower sequence
+    // number: the numbers on the wire are monotonic in transmit order.
+    let mut out = [Record::new(0, Priority::Telemetry, 0, 0, &[0; 4]); 4];
+    assert_eq!(decode_frame(&frame[..n], &mut out), Ok(2));
+    assert_eq!(out[0].priority, Priority::Alarm);
+    assert_eq!(out[0].seq, 0);
+    assert_eq!(out[1].priority, Priority::Telemetry);
+    assert_eq!(out[1].seq, 1);
+}
+
+#[test]
+fn reconnect_resets_channel_deadband_state_and_keeps_counters() {
+    let mut link = DeadbandLink::<1, 4, 80>::new(80, 1);
+    link.set_channel(0, 50, 0);
+    assert!(link.offer(0, 100, 0).is_send());
+    assert_eq!(link.offer(0, 110, 1), OfferOutcome::Suppressed);
+    assert_eq!(link.channel(0).suppressed, 1);
+
+    link.reconnect();
+    assert_eq!(link.ledger.epoch(), 1);
+    assert_eq!(link.channel(0).last_sent(), None);
+    // The accounting survives the reconnect.
+    assert_eq!(link.channel(0).offered, 2);
+    assert_eq!(link.channel(0).sent, 1);
+    assert_eq!(link.channel(0).suppressed, 1);
+    // The next sample is sent again: the reference value was forgotten.
+    assert!(link.offer(0, 110, 2).is_send());
+}
+
+#[test]
+fn set_channel_preserves_counters_and_last_sent() {
+    let mut link = DeadbandLink::<1, 4, 80>::new(80, 1);
+    link.set_channel(0, 50, 0);
+    assert!(link.offer(0, 100, 0).is_send());
+    // Re-applying the same configuration is a policy update, not a reset.
+    link.set_channel(0, 50, 0);
+    assert_eq!(link.channel(0).offered, 1);
+    assert_eq!(link.channel(0).sent, 1);
+    assert_eq!(link.channel(0).last_sent(), Some(100));
+    assert_eq!(link.offer(0, 110, 1), OfferOutcome::Suppressed);
+}
+
+#[test]
+fn a_record_the_queue_rejects_is_not_counted_as_sent() {
+    let mut link = DeadbandLink::<1, 2, 80>::new(160, 2);
+    link.set_channel(0, 50, 0);
+    assert_eq!(link.alarm(0, &[1], 0), Some(PushOutcome::Stored));
+    assert_eq!(link.alarm(0, &[2], 0), Some(PushOutcome::Stored));
+    let outcome = link.offer(0, 100, 1);
+    assert_eq!(outcome, OfferOutcome::Queued(PushOutcome::DroppedIncoming));
+    assert!(!outcome.is_send());
+    assert_eq!(link.queue.dropped, 1);
+    assert_eq!(link.channel(0).sent, 0);
+    assert_eq!(link.channel(0).passed, 1);
 }
 
 #[test]

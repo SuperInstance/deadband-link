@@ -20,6 +20,11 @@
 //!    windows in a fixed-size queue and are packed, unsplit, into
 //!    `<= MTU` frames when a window opens.
 //!
+//! Every packed frame ends with an integrity trailer — a full 32-bit
+//! epoch and a CRC-16 — so a bit flip on the radio link is detected
+//! instead of being decoded as a valid but wrong reading
+//! ([`integrity`]).
+//!
 //! `#![no_std]`, no alloc, zero dependencies, `forbid(unsafe_code)`.
 //! All state lives in const-generic fixed arrays sized at compile time.
 //!
@@ -55,12 +60,14 @@
 #![warn(missing_docs)]
 
 pub mod channel;
+pub mod integrity;
 pub mod ledger;
 pub mod packer;
 pub mod queue;
 pub mod record;
 
 pub use channel::{Channel, Decision};
+pub use integrity::{crc16, decode_frame, verify_frame, FrameError};
 pub use ledger::{Ledger, Refusal};
 pub use packer::Packer;
 pub use queue::{PushOutcome, Queue};
@@ -71,14 +78,23 @@ pub use record::{Priority, Record, MAX_PAYLOAD};
 pub enum OfferOutcome {
     /// Suppressed by the deadband; nothing was queued.
     Suppressed,
-    /// Queued (possibly evicting a lower-priority record).
+    /// Queued (possibly evicting a lower-priority record, or rejected
+    /// by the queue's overflow policy).
     Queued(PushOutcome),
 }
 
 impl OfferOutcome {
-    /// Whether the sample was sent to the queue.
+    /// Whether the sample was stored in the queue for transmission.
+    ///
+    /// This is `false` for a suppressed sample *and* for a sample the
+    /// queue rejected ([`PushOutcome::DroppedIncoming`]): a record that
+    /// was dropped was never sent, and counting it as sent would make
+    /// the channel's accounting lie (outside-builder finding ob-04 F2).
     pub fn is_send(&self) -> bool {
-        matches!(self, OfferOutcome::Queued(_))
+        match self {
+            OfferOutcome::Queued(outcome) => outcome.is_stored(),
+            OfferOutcome::Suppressed => false,
+        }
     }
 }
 
@@ -97,7 +113,6 @@ impl OfferOutcome {
 /// allocation-free work.
 pub struct DeadbandLink<const CH: usize, const N: usize, const MTU: usize = 80> {
     channels: [Channel; CH],
-    seqs: [u16; CH],
     /// The store-and-forward queue.
     pub queue: Queue<N>,
     /// The window budget ledger.
@@ -114,7 +129,6 @@ impl<const CH: usize, const N: usize, const MTU: usize> DeadbandLink<CH, N, MTU>
     pub fn new(byte_budget: u32, packet_budget: u32) -> Self {
         DeadbandLink {
             channels: [Channel::new(0, 0); CH],
-            seqs: [0; CH],
             queue: Queue::new(),
             ledger: Ledger::new(byte_budget, packet_budget),
             packer: Packer::new(),
@@ -123,8 +137,17 @@ impl<const CH: usize, const N: usize, const MTU: usize> DeadbandLink<CH, N, MTU>
 
     /// Configure one channel's deadband width (in the caller's scaled
     /// units) and heartbeat interval in seconds.
+    ///
+    /// This is a *reconfiguration*, not a reset: the channel's counters
+    /// and its last-sent reference are preserved, so re-applying the
+    /// same parameters (or raising the heartbeat to save battery) never
+    /// silently loses accounting and never forces the next sample to
+    /// send. Use [`DeadbandLink::reset_channel`] to forget a channel's
+    /// last-sent reference, and note that a change of the value's
+    /// *scale* needs that reset — the preserved reference would be
+    /// meaningless in the new units.
     pub fn set_channel(&mut self, idx: usize, delta: i32, heartbeat_s: u32) {
-        self.channels[idx] = Channel::new(delta, heartbeat_s);
+        self.channels[idx].configure(delta, heartbeat_s);
     }
 
     /// Access a channel's counters.
@@ -132,24 +155,18 @@ impl<const CH: usize, const N: usize, const MTU: usize> DeadbandLink<CH, N, MTU>
         &self.channels[idx]
     }
 
+    /// Forget a channel's last-sent reference: the next sample offered
+    /// on it is sent whatever the deadband says. The channel's counters
+    /// are kept.
+    pub fn reset_channel(&mut self, idx: usize) {
+        self.channels[idx].reset();
+    }
+
     /// Offer a scaled-integer sample on channel `idx` at `now_s`.
     /// The payload carried is the value's little-endian `i32` bytes.
     /// Priority is [`Priority::Telemetry`].
     pub fn offer(&mut self, idx: usize, value: i32, now_s: u32) -> OfferOutcome {
-        match self.channels[idx].offer(value, now_s) {
-            Decision::Suppress => OfferOutcome::Suppressed,
-            Decision::Send => {
-                let seq = self.next_seq(idx);
-                let rec = Record::new(
-                    idx as u8,
-                    Priority::Telemetry,
-                    seq,
-                    now_s,
-                    &value.to_le_bytes(),
-                );
-                OfferOutcome::Queued(self.queue.push(rec))
-            }
-        }
+        self.enqueue(idx, value, Priority::Telemetry, &value.to_le_bytes(), now_s)
     }
 
     /// Offer a sample with an explicit payload and priority, still
@@ -162,34 +179,43 @@ impl<const CH: usize, const N: usize, const MTU: usize> DeadbandLink<CH, N, MTU>
         payload: &[u8],
         now_s: u32,
     ) -> OfferOutcome {
-        match self.channels[idx].offer(value, now_s) {
-            Decision::Suppress => OfferOutcome::Suppressed,
-            Decision::Send => {
-                let seq = self.next_seq(idx);
-                let rec = Record::new(idx as u8, priority, seq, now_s, payload);
-                OfferOutcome::Queued(self.queue.push(rec))
-            }
-        }
+        self.enqueue(idx, value, priority, payload, now_s)
     }
 
     /// Raise an alarm on channel `idx`: bypasses the deadband (alarms
-    /// are not samples), takes [`Priority::Alarm`], and updates the
-    /// channel's last-sent value bookkeeping only in sequence space.
+    /// are not samples) and takes [`Priority::Alarm`]. The channel's
+    /// counters and its last-sent reference are untouched — an alarm is
+    /// not a sample of the channel's value.
     /// Returns the push outcome so evictions are visible.
     pub fn alarm(&mut self, idx: usize, payload: &[u8], now_s: u32) -> Option<PushOutcome> {
-        let rec = Record::try_new(
-            idx as u8,
-            Priority::Alarm,
-            self.next_seq(idx),
-            now_s,
-            payload,
-        )?;
+        let rec = Record::try_new(idx as u8, Priority::Alarm, 0, now_s, payload)?;
         Some(self.queue.push(rec))
     }
 
-    /// A reconnect happened: reset the ledger to a fresh window. The
-    /// queue survives; queued records keep their order and priority.
+    /// A reconnect happened: reset the ledger to a fresh window and
+    /// forget every channel's last-sent reference.
+    ///
+    /// The queue survives; queued records keep their order and priority.
+    ///
+    /// The deadband state is reset because the receiver's state is
+    /// unknown after a link drop: keeping the old reference would let a
+    /// small drift stay suppressed forever. The channel *counters* are
+    /// kept — a reconnect is not a reset of the accounting. Use
+    /// [`DeadbandLink::reconnect_preserving_deadband`] to keep the
+    /// references (only safe when the receiver really did keep them).
     pub fn reconnect(&mut self) {
+        self.ledger.new_epoch();
+        for channel in self.channels.iter_mut() {
+            channel.reset();
+        }
+    }
+
+    /// A reconnect happened, but the deadband references are kept.
+    ///
+    /// Use this only when the receiver is known to have kept its state
+    /// (for example a store-and-forward link that never lost an
+    /// acknowledged frame).
+    pub fn reconnect_preserving_deadband(&mut self) {
         self.ledger.new_epoch();
     }
 
@@ -199,9 +225,30 @@ impl<const CH: usize, const N: usize, const MTU: usize> DeadbandLink<CH, N, MTU>
             .pack_next(&mut self.queue, &mut self.ledger, frame)
     }
 
-    fn next_seq(&mut self, idx: usize) -> u16 {
-        let s = self.seqs[idx];
-        self.seqs[idx] = s.wrapping_add(1);
-        s
+    /// Deadband gate, queue push, commit — in that order.
+    ///
+    /// The channel's last-sent reference moves only when the queue
+    /// actually stored the record: a record the queue rejected was
+    /// never sent, so it must not be counted as sent (outside-builder
+    /// finding ob-04 F2).
+    fn enqueue(
+        &mut self,
+        idx: usize,
+        value: i32,
+        priority: Priority,
+        payload: &[u8],
+        now_s: u32,
+    ) -> OfferOutcome {
+        if !self.channels[idx].gate(value, now_s) {
+            return OfferOutcome::Suppressed;
+        }
+        // The sequence number is stamped by the packer, in transmit
+        // order; a queued record carries 0.
+        let rec = Record::new(idx as u8, priority, 0, now_s, payload);
+        let outcome = self.queue.push(rec);
+        if outcome.is_stored() {
+            self.channels[idx].commit_sent(value, now_s);
+        }
+        OfferOutcome::Queued(outcome)
     }
 }

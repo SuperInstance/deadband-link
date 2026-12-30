@@ -52,6 +52,16 @@ inside the window's budget.
 Packing is peek-then-commit: if the ledger refuses a frame, the queue
 is left exactly as it was. Nothing is consumed by a failed attempt.
 
+**Frame integrity.** Every packed frame ends with a 6-byte trailer: the
+full 32-bit epoch and a CRC-16 over the whole frame. A bit flip on the
+radio link is *detected* instead of being decoded as a valid-but-wrong
+reading, and the epoch in the trailer identifies the window (the
+header's `epoch_lo` byte only carries its low 8 bits). The trailer is
+reserved before records are chosen, so a frame never overflows — and at
+the 80-byte MTU it costs one 13-byte record per frame (6 -> 5).
+`integrity::verify_frame` and `integrity::decode_frame` do the check
+for you.
+
 **Batching rule (caller-side, used in the simulation):** don't call
 `pack_next` the instant one record lands — you will spend whole packets
 on single records. Transmit when an alarm is queued, when a full frame
@@ -87,25 +97,26 @@ using the same frame format and queue capacity. Six channels over
 30 min: slow temp/humidity/pressure, GPS-ish steps, fast vitals-like,
 bursty accel, plus rare alarms. Link: 60 s up / 10 s reconnect,
 20 packets per window, 1 s per packet, 80-byte frames, 13-byte records
-(6 per frame). 4,506 samples generated.
+(5 per frame, with the 6-byte integrity trailer). 4,506 samples
+generated.
 
 | metric | naive FIFO | deadband-link |
 |---|---|---|
-| packets used | 520 | **312** (−40%) |
+| packets used | 520 | **359** (−31%) |
 | samples suppressed by deadband | 0 | 3,009 (67%) |
-| records dropped (queue overflow) | 1,201 | **0** |
-| delivered samples | 3,050 | 1,493 |
-| mean staleness at delivery | 82.91 s | **4.16 s** |
-| alarm latency (mean) | 85.8 s | **2.17 s** |
-| alarms delivered | 5 / 6 | **6 / 6** |
+| records dropped (queue overflow) | 1,700 | **0** |
+| delivered samples | 2,550 | 1,497 |
+| mean staleness at delivery | 87.08 s | **3.71 s** |
+| alarm latency (mean) | 91.0 s | **2.17 s** |
+| alarms delivered | 4 / 6 | **6 / 6** |
 | windows exhausted | 26 / 26 (100%) | **0 / 26 (0%)** |
 
 **Honest losses.** The naive policy *delivers more raw samples*
-(3,050 vs 1,493) — that is the trade, stated plainly: deadband-link
-delivers fewer, fresher, prioritised samples and spends 40% fewer
-packets doing it, while the naive queue silently drops 1,201 records
+(2,550 vs 1,497) — that is the trade, stated plainly: deadband-link
+delivers fewer, fresher, prioritised samples and spends 31% fewer
+packets doing it, while the naive queue silently drops 1,700 records
 (including, in effect, an alarm's timeliness: one alarm arrived after
-the run's accounting of useful latency, mean 85.8 s) and exhausts every
+the run's accounting of useful latency, mean 91.0 s) and exhausts every
 single window. If your application values sample count over freshness
 and alarm latency, the naive column is your answer and this crate is
 not. Staleness is measured only over delivered samples in both
@@ -117,14 +128,18 @@ Reproduce: `python3 experiments/sim.py`.
 ## ESP32-S3 envelope
 
 - `DeadbandLink<6, 32, 80>` (6 channels, 32-record queue, 80-byte MTU)
-  is **1,800 bytes** of state (measured by an integration test that
+  is **1,840 bytes** of state (measured by an integration test that
   fails if it grows past 2.5 KiB).
 - No heap, no locks, no clock reads, no radio assumptions: callers pass
   `now_s` in. Every operation is bounded array work — core-0 friendly
   next to a radio stack that owns core 1.
 - Wire format per record: 9-byte header
   (`channel, priority, len, seq u16 LE, time_s u32 LE`) + payload
-  (≤ 32 bytes); frame: 2-byte header (`epoch_lo, count`) + records.
+  (≤ 32 bytes); frame: 2-byte header (`epoch_lo, count`) + records +
+  6-byte trailer (`epoch u32 LE, crc16 u16 LE`). The `seq` is a
+  link-wide transmit sequence number, stamped by the packer, so it is
+  monotonic in transmit order; a hole means a record never reached the
+  wire (the queue dropped it), never that a sample was coalesced away.
 
 ## Invariants (tested)
 
@@ -136,6 +151,17 @@ Reproduce: `python3 experiments/sim.py`.
 5. Overflow only ever drops the lowest-priority oldest record, or the
    incoming record if it is strictly the lowest — and always counts it.
 6. Reconnect (`new_epoch`) resets budgets and never touches the queue.
+7. A reconnect also forgets every channel's last-sent reference (the
+   receiver's state is unknown after a link drop); the channel counters
+   survive it.
+8. `set_channel` reconfigures a channel: its counters and its
+   last-sent reference are kept, so a live policy update loses no
+   accounting. `reset_channel` is the explicit reset.
+9. Sequence numbers on the wire are monotonic in transmit order, so
+   priority packing cannot produce a hole that heals inside one frame.
+10. Every frame carries a CRC-16 over its whole contents and the full
+    32-bit epoch; `integrity::decode_frame` rejects a corrupted frame
+    as a whole.
 
 ## Near-miss routing — what this crate is *not*
 
@@ -168,7 +194,8 @@ link.offer(0, 217, 10);      // suppressed: +0.2 < delta
 link.alarm(0, &[1], 11);     // bypasses deadband, jumps the queue
 let mut frame = [0u8; 80];
 let n = link.pack_next(&mut frame).unwrap(); // charge ledger, fill frame
-link.reconnect();            // new epoch: budgets reset, queue survives
+link.reconnect();            // new epoch: budgets reset, queue survives,
+                               // and the deadband reference is forgotten
 ```
 
 MSRV 1.70. License MIT.

@@ -14,18 +14,30 @@
 //!    If the ledger refuses, the queue is left exactly as it was —
 //!    packing is a peek-then-commit operation, never a destructive one.
 //!
-//! Frame layout: `[epoch_lo: u8][count: u8][record …]`, each record in
-//! [`Record`](crate::Record)'s wire encoding.
+//! Frame layout: `[epoch_lo: u8][count: u8][record …][epoch: u32 LE]
+//! [crc16: u16 LE]` — see [`crate::integrity`] for the trailer.
+//!
+//! # Sequence numbers
+//!
+//! The packer stamps each record with a link-wide transmit sequence
+//! number as it writes it, so the numbers on the wire are monotonic in
+//! transmit order. Priority ordering therefore cannot produce a
+//! sequence hole that heals inside one frame (outside-builder finding
+//! ob-04 F3). The number is assigned at transmit time; a record that is
+//! still queued carries `0`.
 
+use crate::integrity::crc16;
 use crate::ledger::{Ledger, Refusal};
 use crate::queue::Queue;
-use crate::record::{Record, FRAME_HEADER};
+use crate::record::{Record, FRAME_HEADER, FRAME_TRAILER};
 
 /// Stateless packer for frames of `MTU` bytes (default 80).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Packer<const MTU: usize = 80> {
     /// Records dropped because they could never fit a frame.
     pub oversize_dropped: u64,
+    /// Next link-wide transmit sequence number.
+    next_seq: u16,
 }
 
 impl<const MTU: usize> Packer<MTU> {
@@ -33,6 +45,7 @@ impl<const MTU: usize> Packer<MTU> {
     pub const fn new() -> Self {
         Packer {
             oversize_dropped: 0,
+            next_seq: 0,
         }
     }
 
@@ -64,14 +77,14 @@ impl<const MTU: usize> Packer<MTU> {
         let mut count = 0usize;
         loop {
             // Highest-priority, oldest, not-yet-chosen record that fits
-            // the remaining space.
+            // the remaining space (the trailer is reserved up front).
             let mut best: Option<usize> = None;
             for (i, &is_chosen) in chosen.iter().enumerate().take(queue.len()) {
                 if is_chosen {
                     continue;
                 }
                 let rec = queue.get(i).unwrap();
-                if used + rec.encoded_len() > MTU {
+                if used + rec.encoded_len() + FRAME_TRAILER > MTU {
                     continue;
                 }
                 match best {
@@ -103,7 +116,8 @@ impl<const MTU: usize> Packer<MTU> {
             return Err(Refusal::RecordTooLarge { len, mtu: MTU });
         }
         // Phase 2 (ledger): charge for the frame as a whole.
-        ledger.try_admit(used as u32)?;
+        let total = used + FRAME_TRAILER;
+        ledger.try_admit(total as u32)?;
         // Phase 3 (commit): write the frame, then remove chosen records
         // from the queue (highest storage index first, so indices of the
         // remaining chosen records stay valid).
@@ -135,10 +149,18 @@ impl<const MTU: usize> Packer<MTU> {
             }
             let i = best.unwrap();
             written[i] = true;
-            let rec: Record = *queue.get(i).unwrap();
+            let mut rec: Record = *queue.get(i).unwrap();
+            // Stamp the transmit sequence number in transmit order.
+            rec.seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
             off += rec.encode_into(&mut frame[off..]).unwrap();
         }
         debug_assert_eq!(off, used);
+        // Trailer: the full epoch, then a CRC-16 over everything but
+        // the CRC field itself.
+        frame[off..off + 4].copy_from_slice(&ledger.epoch().to_le_bytes());
+        let crc = crc16(&frame[..off + 4]);
+        frame[off + 4..off + 6].copy_from_slice(&crc.to_le_bytes());
         let mut i = queue.len();
         while i > 0 {
             i -= 1;
@@ -146,6 +168,6 @@ impl<const MTU: usize> Packer<MTU> {
                 queue.remove_at(i);
             }
         }
-        Ok(used)
+        Ok(total)
     }
 }

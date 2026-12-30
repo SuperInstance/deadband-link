@@ -23,6 +23,14 @@ pub enum PushOutcome {
     DroppedIncoming,
 }
 
+impl PushOutcome {
+    /// Whether the incoming record was stored in the queue (as opposed
+    /// to rejected by the overflow policy).
+    pub fn is_stored(&self) -> bool {
+        matches!(self, PushOutcome::Stored | PushOutcome::StoredEvicting(_))
+    }
+}
+
 /// A store-and-forward queue holding at most `N` records.
 #[derive(Clone, Debug)]
 pub struct Queue<const N: usize> {
