@@ -1,17 +1,17 @@
 [package]
 name = "deadband-link"
-version = "0.1.3"
+version = "0.1.5"
 edition = "2021"
 rust-version = "1.70"
-license = "MIT"
 description = "Deadband coalescing, a byte/packet budget ledger, and priority store-and-forward for telemetry over extreme links (80-byte MTU, ~60 s windows, ~20 packets per window). no_std, no alloc, zero dependencies."
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/SuperInstance/deadband-link"
-documentation = "https://docs.rs/deadband-link"
 homepage = "https://crates.io/crates/deadband-link"
+documentation = "https://docs.rs/deadband-link"
 readme = "README.md"
 keywords = ["telemetry", "sensor", "store-and-forward", "bandwidth", "iot"]
 categories = ["embedded", "no-std", "algorithms", "no-std::no-alloc"]
-exclude = ["experiments/__pycache__/**"]
+exclude = ["experiments/__pycache__/**", "target"]
 
 [dependencies]
 
